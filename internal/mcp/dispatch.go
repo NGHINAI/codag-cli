@@ -89,7 +89,7 @@ func runChildAndCompact(ctx context.Context, cmd string, args []string, level, s
 		ctx = context.Background()
 	}
 
-	lines, runErr := childexec.Collect(ctx, cmd, args, mcpMaxLines, mcpTimeout)
+	lines, truncated, runErr := childexec.Collect(ctx, cmd, args, mcpMaxLines, mcpTimeout)
 	if len(lines) == 0 {
 		if runErr != nil {
 			return "", fmt.Errorf("child failed and produced no output: %w", runErr)
@@ -99,7 +99,8 @@ func runChildAndCompact(ctx context.Context, cmd string, args []string, level, s
 	if errors.Is(runErr, context.Canceled) {
 		return "", fmt.Errorf("cancelled: %w", runErr)
 	}
-	if errors.Is(runErr, context.DeadlineExceeded) {
+	timedOut := errors.Is(runErr, context.DeadlineExceeded)
+	if timedOut {
 		runErr = nil
 	}
 
@@ -118,14 +119,33 @@ func runChildAndCompact(ctx context.Context, cmd string, args []string, level, s
 	if err != nil {
 		return "", wrapAPIError(err)
 	}
-	return resp.Text, nil
+	text := resp.Text
+	if truncated {
+		text += "\n\n" + truncationNote(mcpMaxLines)
+	}
+	if timedOut {
+		text += "\n\n" + timeoutNote(mcpTimeout)
+	}
+	return text, nil
+}
+
+// truncationNote and timeoutNote are appended to the agent-visible tool
+// output so a partial compact is never mistaken for full log coverage.
+// Collection keeps the oldest lines and drops the newest — for incident
+// work the agent usually wants the opposite, so tell it how to narrow.
+func truncationNote(maxLines int) string {
+	return fmt.Sprintf("[codag] note: input truncated at %d lines — the oldest %d were compacted and the newest dropped. Narrow the log window (e.g. --since, --tail, --limit) and rerun for full coverage.", maxLines, maxLines)
+}
+
+func timeoutNote(limit time.Duration) string {
+	return fmt.Sprintf("[codag] note: the log command was stopped at the %s collection limit; output may be incomplete. Narrow the log window (e.g. --since, --tail, --limit) and rerun for full coverage.", limit)
 }
 
 func compactRawText(raw string, level, service, incidentType string) (string, error) {
 	if raw == "" {
 		return "", fmt.Errorf("empty input")
 	}
-	lines, err := readNonEmptyLines(strings.NewReader(raw), mcpMaxLines)
+	lines, truncated, err := readNonEmptyLines(strings.NewReader(raw), mcpMaxLines)
 	if err != nil {
 		return "", fmt.Errorf("read input: %w", err)
 	}
@@ -141,7 +161,11 @@ func compactRawText(raw string, level, service, incidentType string) (string, er
 	if err != nil {
 		return "", wrapAPIError(err)
 	}
-	return resp.Text, nil
+	text := resp.Text
+	if truncated {
+		text += "\n\n" + truncationNote(mcpMaxLines)
+	}
+	return text, nil
 }
 
 func deterministicCompact(req api.CapsuleRequest) (*api.CompactResponse, error) {

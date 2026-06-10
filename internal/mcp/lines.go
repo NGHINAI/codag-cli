@@ -11,21 +11,23 @@ import (
 
 const maxLineLen = 256 * 1024
 
-func readNonEmptyLines(r io.Reader, maxLines int) ([]string, error) {
+// readNonEmptyLines reads up to maxLines non-empty lines. truncated is
+// true when at least one more non-empty line existed past the cap, so
+// callers can tell the agent that the compact view is missing data.
+func readNonEmptyLines(r io.Reader, maxLines int) (out []string, truncated bool, err error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, maxLineLen), maxLineLen)
-	var out []string
 	for scanner.Scan() {
 		line := strings.TrimRight(scanner.Text(), "\r\n")
 		if line == "" {
 			continue
 		}
-		out = append(out, line)
 		if maxLines > 0 && len(out) >= maxLines {
-			break
+			return out, true, scanner.Err()
 		}
+		out = append(out, line)
 	}
-	return out, scanner.Err()
+	return out, false, scanner.Err()
 }
 
 // linesToRecords mirrors cli/cmd/io.go:linesToRecords — converts plain

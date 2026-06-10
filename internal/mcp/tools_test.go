@@ -74,12 +74,30 @@ func TestValidateLogCommand_RejectsSensitiveLocalFiles(t *testing.T) {
 }
 
 func TestReadNonEmptyLinesCapsInput(t *testing.T) {
-	lines, err := readNonEmptyLines(strings.NewReader("a\n\nb\nc\n"), 2)
+	lines, truncated, err := readNonEmptyLines(strings.NewReader("a\n\nb\nc\n"), 2)
 	if err != nil {
 		t.Fatalf("readNonEmptyLines: %v", err)
 	}
 	if got := strings.Join(lines, ","); got != "a,b" {
 		t.Fatalf("lines = %q, want a,b", got)
+	}
+	if !truncated {
+		t.Fatal("truncated = false, want true — line c was dropped")
+	}
+}
+
+func TestReadNonEmptyLinesNoTruncationAtExactCap(t *testing.T) {
+	// Blank lines after the cap are not data — reaching the cap with
+	// nothing real behind it must not report truncation.
+	lines, truncated, err := readNonEmptyLines(strings.NewReader("a\nb\n\n\n"), 2)
+	if err != nil {
+		t.Fatalf("readNonEmptyLines: %v", err)
+	}
+	if got := strings.Join(lines, ","); got != "a,b" {
+		t.Fatalf("lines = %q, want a,b", got)
+	}
+	if truncated {
+		t.Fatal("truncated = true, want false when nothing non-empty was dropped")
 	}
 }
 
@@ -178,5 +196,43 @@ func TestCompactRawTextUsesDeterministicFreeCompact(t *testing.T) {
 	}
 	if freeCalls != 1 {
 		t.Fatalf("freeCalls = %d, want 1", freeCalls)
+	}
+}
+
+// TestCompactRawTextNotesTruncation verifies the agent-visible output says
+// when input was cut at the line cap, so the agent doesn't treat a partial
+// compact as full log coverage.
+func TestCompactRawTextNotesTruncation(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/anonymous/token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token":      "cda_mcp-test",
+				"token_type": "Bearer",
+			})
+		case "/v1/free/compact":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"text":  "[x1] deterministic summary",
+				"stats": map[string]any{"elapsed_ms": 1},
+			})
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("CODAG_SERVER", srv.URL)
+
+	raw := strings.Repeat("error 42\n", mcpMaxLines+1)
+	got, err := compactRawText(raw, "info", "api", "")
+	if err != nil {
+		t.Fatalf("compactRawText: %v", err)
+	}
+	if !strings.HasPrefix(got, "[x1] deterministic summary") {
+		t.Fatalf("summary missing from output: %q", got)
+	}
+	if !strings.Contains(got, "truncated") || !strings.Contains(got, "oldest") {
+		t.Fatalf("truncation note missing from output: %q", got)
 	}
 }

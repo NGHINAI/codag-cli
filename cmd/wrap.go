@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	osexec "os/exec"
 	"strings"
@@ -93,10 +94,11 @@ func runWrap(cmd *cobra.Command, args []string) error {
 	}
 
 	var lines []string
+	var truncated, timedOut bool
 	var err error // child-command exit error; nil for the stdin path
 	if len(args) > 0 {
 		var fatalErr error
-		lines, err, fatalErr = readChildOutput(args)
+		lines, truncated, timedOut, err, fatalErr = readChildOutput(args)
 		if fatalErr != nil {
 			return fatalErr // child produced no output AND failed to start
 		}
@@ -110,7 +112,7 @@ func runWrap(cmd *cobra.Command, args []string) error {
 				"  e.g. `codag wrap -- vercel logs --since=1h`\n" +
 				"       `cat /var/log/app.log | codag wrap`")
 		}
-		lines, err = readLines(os.Stdin)
+		lines, truncated, err = readLines(os.Stdin)
 		if err != nil {
 			return fmt.Errorf("read stdin: %w", err)
 		}
@@ -119,6 +121,10 @@ func runWrap(cmd *cobra.Command, args []string) error {
 		}
 		err = nil
 	}
+	// Warn before the (possibly slow) compaction, and on stderr even with
+	// --quiet: a partial compact presented as full coverage is a
+	// correctness problem, not chrome.
+	warnIncomplete(os.Stderr, truncated, timedOut)
 
 	level, _ := cmd.Flags().GetString("level")
 	service, _ := cmd.Flags().GetString("service")
@@ -233,18 +239,31 @@ func runWrap(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func readChildOutput(args []string) (lines []string, runErr error, fatalErr error) {
-	lines, runErr = childexec.Collect(context.Background(), args[0], args[1:], wrapMaxLines, wrapTimeout)
+func readChildOutput(args []string) (lines []string, truncated, timedOut bool, runErr error, fatalErr error) {
+	lines, truncated, runErr = childexec.Collect(context.Background(), args[0], args[1:], wrapMaxLines, wrapTimeout)
 	if len(lines) == 0 {
 		if runErr != nil {
-			return nil, nil, fmt.Errorf("child command failed and produced no output: %w", runErr)
+			return nil, false, false, nil, fmt.Errorf("child command failed and produced no output: %w", runErr)
 		}
-		return nil, nil, fmt.Errorf("child command produced no log lines")
+		return nil, false, false, nil, fmt.Errorf("child command produced no log lines")
 	}
 	if errors.Is(runErr, context.DeadlineExceeded) {
 		runErr = nil
+		timedOut = true
 	}
-	return lines, runErr, nil
+	return lines, truncated, timedOut, runErr, nil
+}
+
+// warnIncomplete tells the user when the input was cut short — by the
+// line cap (oldest lines kept, newest dropped) or the collection timeout.
+// Stderr only, so stdout stays clean for pipes and agents.
+func warnIncomplete(w io.Writer, truncated, timedOut bool) {
+	if truncated {
+		fmt.Fprintf(w, "[codag] warning: input truncated at %d lines — the oldest %d were kept and the newest dropped. Narrow the log window (e.g. --since/--tail) for full coverage.\n", wrapMaxLines, wrapMaxLines)
+	}
+	if timedOut {
+		fmt.Fprintf(w, "[codag] warning: log command stopped at the %s collection limit; output may be incomplete.\n", wrapTimeout)
+	}
 }
 
 func jsonOut(v any) error {

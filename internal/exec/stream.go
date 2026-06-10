@@ -29,15 +29,23 @@ const maxLineLen = 256 * 1024
 // On context cancel or maxLines reached, the child is killed via the
 // context. Always drain the channel — leaking a reader leaks a goroutine.
 type Streamed struct {
-	Lines <-chan string
-	wait  func() error
+	Lines    <-chan string
+	wait     func() error
+	hitLimit *atomic.Bool
 }
 
 func (s *Streamed) Wait() error { return s.wait() }
 
+// HitLimit reports whether the stream stopped because maxLines was
+// reached — the child was killed mid-output and the newest lines were
+// dropped. Callers should surface this so a partial collection is not
+// presented as full coverage.
+func (s *Streamed) HitLimit() bool { return s.hitLimit.Load() }
+
 // Collect streams a child command into memory with practical incident-sized
 // bounds. maxLines = 0 means unlimited; timeout = 0 means no extra timeout.
-func Collect(ctx context.Context, cmd string, args []string, maxLines int, timeout time.Duration) ([]string, error) {
+// truncated is true when the maxLines cap cut the stream short.
+func Collect(ctx context.Context, cmd string, args []string, maxLines int, timeout time.Duration) (lines []string, truncated bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -48,13 +56,12 @@ func Collect(ctx context.Context, cmd string, args []string, maxLines int, timeo
 	}
 	s, err := Stream(ctx, cmd, args, maxLines)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var lines []string
 	for line := range s.Lines {
 		lines = append(lines, line)
 	}
-	return lines, s.Wait()
+	return lines, s.HitLimit(), s.Wait()
 }
 
 // Stream starts the child and begins emitting lines on the returned
@@ -95,7 +102,7 @@ func stream(ctx context.Context, cmd string, args []string, maxLines int, emitSt
 	var wg sync.WaitGroup
 	var emitted int
 	var emittedMu sync.Mutex
-	var hitLimit atomic.Bool
+	hitLimit := &atomic.Bool{}
 	scanErrs := make(chan error, 2)
 	var stderrMu sync.Mutex
 	var stderrTail []string
@@ -182,7 +189,8 @@ func stream(ctx context.Context, cmd string, args []string, maxLines int, emitSt
 	}()
 
 	return &Streamed{
-		Lines: out,
-		wait:  func() error { return <-waitErr },
+		Lines:    out,
+		wait:     func() error { return <-waitErr },
+		hitLimit: hitLimit,
 	}, nil
 }

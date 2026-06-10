@@ -25,21 +25,23 @@ func resolveAPIClient(cmd *cobra.Command) *api.Client {
 const maxLineLen = 256 * 1024
 const maxInputLines = 20_000
 
-func readLines(r io.Reader) ([]string, error) {
+// readLines reads up to maxInputLines non-empty lines. truncated is true
+// when at least one more non-empty line existed past the cap, so the
+// caller can warn that the compact view is missing the newest data.
+func readLines(r io.Reader) (out []string, truncated bool, err error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, maxLineLen), maxLineLen)
-	var out []string
 	for scanner.Scan() {
 		line := strings.TrimRight(scanner.Text(), "\r\n")
 		if line == "" {
 			continue
 		}
-		out = append(out, line)
 		if len(out) >= maxInputLines {
-			break
+			return out, true, scanner.Err()
 		}
+		out = append(out, line)
 	}
-	return out, scanner.Err()
+	return out, false, scanner.Err()
 }
 
 // linesToRecords turns plain text lines into LineRecord with sequential ids.
