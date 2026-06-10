@@ -224,13 +224,21 @@ func runWrap(cmd *cobra.Command, args []string) error {
 
 	// If the child failed, surface its exit code so callers/agents see it.
 	// (No-op for the stdin path — `err` is nil there.)
-	if err != nil {
-		if exitErr, ok := err.(*osexec.ExitError); ok {
-			os.Exit(exitErr.ExitCode())
-		}
-		return err
+	return recordChildExit(err)
+}
+
+// recordChildExit defers a failed child's exit code to Execute instead of
+// os.Exit-ing here. Exiting mid-command skips the cli_command_completed
+// event and the analytics flush in Execute, so the PostHog client (which
+// batches on a 5s interval) silently drops the events for exactly the
+// failed-child runs. Non-exit errors pass through unchanged.
+func recordChildExit(err error) error {
+	var exitErr *osexec.ExitError
+	if errors.As(err, &exitErr) {
+		childExitCode = exitErr.ExitCode()
+		return nil
 	}
-	return nil
+	return err
 }
 
 func readChildOutput(args []string) (lines []string, runErr error, fatalErr error) {

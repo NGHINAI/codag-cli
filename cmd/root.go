@@ -24,6 +24,12 @@ var (
 	cmdFullPath string
 )
 
+// childExitCode is the exit code of a wrapped child command that failed
+// after producing output. runWrap records it via recordChildExit; Execute
+// applies it with os.Exit only after the completion event has fired and
+// analytics have been flushed.
+var childExitCode int
+
 const (
 	autoUpdateInterval = 24 * time.Hour
 	autoUpdateTimeout  = 2 * time.Second
@@ -78,6 +84,11 @@ func Execute() error {
 		analytics.Capture(event, props)
 	}
 	analytics.Shutdown()
+	// A wrapped child failed; propagate its exit code now that the
+	// completion event has fired and the analytics queue is flushed.
+	if err == nil && childExitCode != 0 {
+		os.Exit(childExitCode)
+	}
 	return err
 }
 
